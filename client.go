@@ -63,6 +63,8 @@ func GetOBS() *obsClient {
 // Init 实现 mgin.MginPlugin 接口，解析配置并建立客户端。
 // configData 为 go.obs 节点对应的 yaml 字节。
 func (o *obsClient) Init(configData []byte) {
+	o.clientMu.Lock()
+	defer o.clientMu.Unlock()
 	if len(configData) == 0 {
 		logger.Error("[obs] 配置为空，未初始化")
 		return
@@ -81,23 +83,29 @@ func (o *obsClient) Init(configData []byte) {
 		logger.Error("[obs] endpoint 未配置，OBS 插件未初始化")
 		return
 	}
-	o.cfg = cfg
-
 	// 注意：hwobs 的 configurer 是未导出类型，无法显式声明切片，故按是否有临时凭证分两路调用
-	var err error
+	var (
+		err     error
+		client  *hwobs.ObsClient
+		buckets = make(map[string]*Bucket)
+		order   []string
+	)
 	if cfg.SecurityToken != "" {
-		o.client, err = hwobs.New(cfg.AccessKey, cfg.SecretKey, cfg.Endpoint,
+		client, err = hwobs.New(cfg.AccessKey, cfg.SecretKey, cfg.Endpoint,
 			hwobs.WithMaxRetryCount(cfg.MaxRetryCount),
 			hwobs.WithPathStyle(cfg.PathStyle),
 			hwobs.WithCustomDomainName(cfg.CustomDomain),
 			hwobs.WithSecurityToken(cfg.SecurityToken))
 	} else {
-		o.client, err = hwobs.New(cfg.AccessKey, cfg.SecretKey, cfg.Endpoint,
+		client, err = hwobs.New(cfg.AccessKey, cfg.SecretKey, cfg.Endpoint,
 			hwobs.WithMaxRetryCount(cfg.MaxRetryCount),
 			hwobs.WithPathStyle(cfg.PathStyle),
 			hwobs.WithCustomDomainName(cfg.CustomDomain))
 	}
-	if err != nil {
+	if err != nil || client == nil {
+		if err == nil {
+			err = errors.New("OBS SDK returned nil client")
+		}
 		logger.Error("[obs] 客户端创建失败: " + err.Error())
 		return
 	}
@@ -111,26 +119,45 @@ func (o *obsClient) Init(configData []byte) {
 		}
 		bucketNames = append(bucketNames, cfg.SingleBucket)
 	} else {
+		seen := make(map[string]struct{}, len(cfg.Buckets))
 		for _, b := range cfg.Buckets {
-			if b.Name != "" {
-				bucketNames = append(bucketNames, b.Name)
+			name := strings.TrimSpace(b.Name)
+			if name == "" {
+				continue
 			}
+			if _, exists := seen[name]; exists {
+				continue
+			}
+			seen[name] = struct{}{}
+			bucketNames = append(bucketNames, name)
 		}
 	}
-	for _, name := range bucketNames {
-		b := o.newBucket(name)
-		o.buckets[name] = b
-		o.order = append(o.order, name)
+	if len(bucketNames) == 0 {
+		logger.Error("[obs] 未找到有效桶名，OBS 插件未初始化")
+		return
 	}
+	for _, name := range bucketNames {
+		b := newBucket(cfg, client, name)
+		buckets[name] = b
+		order = append(order, name)
+	}
+	o.cfg, o.client, o.buckets, o.order = cfg, client, buckets, order
 	logger.Info("[obs] 存储插件已初始化, endpoint=" + cfg.Endpoint + ", 桶=" + strings.Join(bucketNames, ","))
 }
 
 // newBucket 为指定桶名构造客户端
 func (o *obsClient) newBucket(name string) *Bucket {
+	if o.cfg == nil {
+		return nil
+	}
+	return newBucket(o.cfg, o.client, name)
+}
+
+func newBucket(cfg *Config, client *hwobs.ObsClient, name string) *Bucket {
 	publicRead := false
 	defaultCT := ""
 	found := false
-	for _, b := range o.cfg.Buckets {
+	for _, b := range cfg.Buckets {
 		if b.Name == name {
 			publicRead = b.Public
 			defaultCT = b.DefaultContentType
@@ -139,16 +166,16 @@ func (o *obsClient) newBucket(name string) *Bucket {
 		}
 	}
 	// 单桶模式从顶层取 public/defaultContentType
-	if !found && name == o.cfg.SingleBucket {
-		publicRead = o.cfg.Public
-		defaultCT = o.cfg.DefaultContentType
+	if !found && name == cfg.SingleBucket {
+		publicRead = cfg.Public
+		defaultCT = cfg.DefaultContentType
 	}
 	return &Bucket{
 		name:       name,
 		publicRead: publicRead,
 		defaultCT:  defaultCT,
-		cfg:        o.cfg,
-		client:     o.client,
+		cfg:        cfg,
+		client:     client,
 	}
 }
 
@@ -199,14 +226,35 @@ type Bucket struct {
 	client     *hwobs.ObsClient
 }
 
+func (b *Bucket) validate() error {
+	if b == nil {
+		return errors.New("obs bucket is nil")
+	}
+	if b.client == nil {
+		return errors.New("obs client is not initialized or already closed")
+	}
+	if b.cfg == nil {
+		return errors.New("obs bucket configuration is unavailable")
+	}
+	return nil
+}
+
 // Name 返回桶名
-func (b *Bucket) Name() string { return b.name }
+func (b *Bucket) Name() string {
+	if b == nil {
+		return ""
+	}
+	return b.name
+}
 
 // IsPublicRead 是否公共读桶
-func (b *Bucket) IsPublicRead() bool { return b.publicRead }
+func (b *Bucket) IsPublicRead() bool { return b != nil && b.publicRead }
 
 // Check 探活：HeadBucket
 func (b *Bucket) Check(ctx context.Context) error {
+	if err := b.validate(); err != nil {
+		return err
+	}
 	_, err := b.client.HeadBucket(b.name)
 	return wrapErr(err)
 }
@@ -220,6 +268,12 @@ func (b *Bucket) Put(ctx context.Context, key string, data []byte, contentType s
 // contentType 为空时使用桶的默认类型，再为空时按扩展名推断，仍为空则 application/octet-stream。
 // 内部按文件大小自动选择简单上传（PutObject）或分片上传。
 func (b *Bucket) Upload(ctx context.Context, key string, body io.Reader, contentType string) error {
+	if err := b.validate(); err != nil {
+		return err
+	}
+	if body == nil {
+		return errors.New("upload body is nil")
+	}
 	if contentType == "" {
 		contentType = b.resolveContentType(key)
 	}
@@ -248,12 +302,21 @@ func (b *Bucket) UploadBytes(ctx context.Context, key string, data []byte, conte
 
 // Download 将指定 key 的内容写入 w（io.WriterAt）。SDK 内部自带签名，私有桶同样可直接读取。
 func (b *Bucket) Download(ctx context.Context, key string, w io.WriterAt) error {
+	if err := b.validate(); err != nil {
+		return err
+	}
+	if w == nil {
+		return errors.New("download writer is nil")
+	}
 	input := &hwobs.GetObjectInput{}
 	input.Bucket = b.name
 	input.Key = key
 	output, err := b.client.GetObject(input)
 	if err != nil {
 		return wrapErr(err)
+	}
+	if output == nil || output.Body == nil {
+		return errors.New("OBS SDK returned empty object response")
 	}
 	defer output.Body.Close()
 	aw := &writeAtWriter{w: w}
@@ -274,6 +337,9 @@ func (b *Bucket) DownloadBytes(ctx context.Context, key string) ([]byte, error) 
 
 // Delete 删除指定 key，不存在不报错。
 func (b *Bucket) Delete(ctx context.Context, key string) error {
+	if err := b.validate(); err != nil {
+		return err
+	}
 	input := &hwobs.DeleteObjectInput{Bucket: b.name, Key: key}
 	_, err := b.client.DeleteObject(input)
 	if err != nil {
@@ -287,6 +353,9 @@ func (b *Bucket) Delete(ctx context.Context, key string) error {
 
 // Exists 判断 key 是否存在
 func (b *Bucket) Exists(ctx context.Context, key string) (bool, error) {
+	if err := b.validate(); err != nil {
+		return false, err
+	}
 	input := &hwobs.HeadObjectInput{Bucket: b.name, Key: key}
 	_, err := b.client.HeadObject(input)
 	if err != nil {
@@ -301,6 +370,9 @@ func (b *Bucket) Exists(ctx context.Context, key string) (bool, error) {
 // List 列举桶内对象，prefix 为前缀过滤，max 为最大返回数量（<=0 取 1000）。
 // 返回的 ObjectInfo 含 Key/Size/LastModified/ETag；OBS 列举接口不返回 ContentType，故该字段为空。
 func (b *Bucket) List(ctx context.Context, prefix string, max int32) ([]ObjectInfo, error) {
+	if err := b.validate(); err != nil {
+		return nil, err
+	}
 	if max <= 0 {
 		max = 1000
 	}
@@ -311,6 +383,9 @@ func (b *Bucket) List(ctx context.Context, prefix string, max int32) ([]ObjectIn
 	output, err := b.client.ListObjects(input)
 	if err != nil {
 		return nil, wrapErr(err)
+	}
+	if output == nil {
+		return nil, errors.New("OBS SDK returned empty list response")
 	}
 	list := make([]ObjectInfo, 0, len(output.Contents))
 	for _, o := range output.Contents {
@@ -327,6 +402,9 @@ func (b *Bucket) List(ctx context.Context, prefix string, max int32) ([]ObjectIn
 // Presign 生成下载预签名 URL，有效期使用配置的 presignExpiry。
 // 公共读桶直接拼接永久可访问的公开 URL；私有桶返回带签名的 URL。
 func (b *Bucket) Presign(ctx context.Context, key string) (string, error) {
+	if err := b.validate(); err != nil {
+		return "", err
+	}
 	if b.publicRead {
 		return b.publicURL(key), nil
 	}
@@ -339,11 +417,17 @@ func (b *Bucket) Presign(ctx context.Context, key string) (string, error) {
 	if err != nil {
 		return "", wrapErr(err)
 	}
+	if output == nil {
+		return "", errors.New("OBS SDK returned empty signed URL response")
+	}
 	return output.SignedUrl, nil
 }
 
 // PresignUpload 生成上传预签名 URL（客户端直传），有效期使用配置的 presignExpiry。
 func (b *Bucket) PresignUpload(ctx context.Context, key string) (string, error) {
+	if err := b.validate(); err != nil {
+		return "", err
+	}
 	input := &hwobs.CreateSignedUrlInput{}
 	input.Method = hwobs.HttpMethodPut
 	input.Bucket = b.name
@@ -353,12 +437,21 @@ func (b *Bucket) PresignUpload(ctx context.Context, key string) (string, error) 
 	if err != nil {
 		return "", wrapErr(err)
 	}
+	if output == nil {
+		return "", errors.New("OBS SDK returned empty signed URL response")
+	}
 	return output.SignedUrl, nil
 }
 
 // UploadMultipart 分片上传（适合超大文件），返回最终 ETag。
 // partSize <= 0 时使用配置或默认 5MB；异常时自动中止分片任务避免产生碎片。
 func (b *Bucket) UploadMultipart(ctx context.Context, key, contentType string, body io.Reader, partSize int64) (string, error) {
+	if err := b.validate(); err != nil {
+		return "", err
+	}
+	if body == nil {
+		return "", errors.New("upload body is nil")
+	}
 	if contentType == "" {
 		contentType = b.resolveContentType(key)
 	}
@@ -367,11 +460,17 @@ func (b *Bucket) UploadMultipart(ctx context.Context, key, contentType string, b
 		return "", wrapErr(err)
 	}
 	if partSize <= 0 {
-		if b.cfg.PartSize > 0 {
+		if b.cfg != nil && b.cfg.PartSize > 0 {
 			partSize = b.cfg.PartSize
 		} else {
 			partSize = defaultPartSize
 		}
+	}
+	if partSize > int64(int(^uint(0)>>1)) {
+		return "", errors.New("multipart part size is too large")
+	}
+	if partSize > 5*1024*1024*1024 {
+		return "", errors.New("multipart part size exceeds OBS limit")
 	}
 
 	// 1) 初始化分片任务
@@ -382,6 +481,9 @@ func (b *Bucket) UploadMultipart(ctx context.Context, key, contentType string, b
 	initOut, err := b.client.InitiateMultipartUpload(initInput)
 	if err != nil {
 		return "", wrapErr(err)
+	}
+	if initOut == nil || initOut.UploadId == "" {
+		return "", errors.New("OBS SDK returned empty multipart upload ID")
 	}
 	uploadID := initOut.UploadId
 
@@ -413,6 +515,10 @@ func (b *Bucket) UploadMultipart(ctx context.Context, key, contentType string, b
 				err = perr
 				return "", wrapErr(perr)
 			}
+			if partOut == nil {
+				err = errors.New("OBS SDK returned empty uploaded part response")
+				return "", err
+			}
 			parts = append(parts, hwobs.Part{PartNumber: partNum, ETag: partOut.ETag})
 			partNum++
 		}
@@ -435,11 +541,18 @@ func (b *Bucket) UploadMultipart(ctx context.Context, key, contentType string, b
 		err = cerr
 		return "", wrapErr(cerr)
 	}
+	if compOut == nil {
+		err = errors.New("OBS SDK returned empty multipart completion response")
+		return "", err
+	}
 	return compOut.ETag, nil
 }
 
 // expiresSeconds 预签名有效期（秒）
 func (b *Bucket) expiresSeconds() int {
+	if b == nil || b.cfg == nil {
+		return 3600
+	}
 	sec := int(b.cfg.presignDuration() / time.Second)
 	if sec <= 0 {
 		return 3600
@@ -449,6 +562,9 @@ func (b *Bucket) expiresSeconds() int {
 
 // publicURL 拼接公共读桶的公开访问 URL
 func (b *Bucket) publicURL(key string) string {
+	if b == nil || b.cfg == nil {
+		return ""
+	}
 	ep := strings.TrimSuffix(b.cfg.Endpoint, "/")
 	if b.cfg.CustomDomain {
 		// 自定义域名已包含桶映射
@@ -469,6 +585,9 @@ func (b *Bucket) publicURL(key string) string {
 
 // shouldResume 是否启用分片上传
 func (b *Bucket) shouldResume(size int64) bool {
+	if b == nil || b.cfg == nil {
+		return false
+	}
 	if b.cfg.ResumeThreshold > 0 {
 		return size > b.cfg.ResumeThreshold
 	}
@@ -477,6 +596,9 @@ func (b *Bucket) shouldResume(size int64) bool {
 
 // resolveContentType 推断内容类型
 func (b *Bucket) resolveContentType(key string) string {
+	if b == nil {
+		return "application/octet-stream"
+	}
 	if b.defaultCT != "" {
 		return b.defaultCT
 	}
@@ -553,6 +675,9 @@ type writeAtWriter struct {
 }
 
 func (a *writeAtWriter) Write(p []byte) (int, error) {
+	if a == nil || a.w == nil {
+		return 0, errors.New("download writer is nil")
+	}
 	n, err := a.w.WriteAt(p, a.off)
 	a.off += int64(n)
 	return n, err
@@ -564,10 +689,20 @@ type writeAtBuf struct {
 }
 
 func (b *writeAtBuf) WriteAt(p []byte, off int64) (int, error) {
+	if b == nil {
+		return 0, errors.New("download buffer is nil")
+	}
+	if off < 0 || off > int64(int(^uint(0)>>1))-int64(len(p)) {
+		return 0, errors.New("invalid write offset")
+	}
 	end := off + int64(len(p))
 	if end > int64(len(b.buf)) {
 		if int64(cap(b.buf)) < end {
-			nb := make([]byte, len(b.buf), end*2)
+			newCap := end
+			if end <= int64(int(^uint(0)>>1))/2 {
+				newCap = end * 2
+			}
+			nb := make([]byte, len(b.buf), int(newCap))
 			copy(nb, b.buf)
 			b.buf = nb
 		}

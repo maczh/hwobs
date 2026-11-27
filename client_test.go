@@ -134,6 +134,65 @@ func TestWriteAtBuf(t *testing.T) {
 	}
 }
 
+func TestWriteAtBufRejectsInvalidOffsets(t *testing.T) {
+	buf := &writeAtBuf{}
+	for _, off := range []int64{-1, int64(^uint(0) >> 1)} {
+		if n, err := buf.WriteAt([]byte("x"), off); err == nil || n != 0 {
+			t.Fatalf("WriteAt(%d) = (%d, %v), want an error and zero bytes", off, n, err)
+		}
+	}
+}
+
+func TestBucketOperationsRejectUnavailableClient(t *testing.T) {
+	var bucket *Bucket
+	if err := bucket.Check(nil); err == nil {
+		t.Fatal("nil bucket Check should return an error")
+	}
+	if err := bucket.Upload(nil, "key", bytes.NewReader(nil), ""); err == nil {
+		t.Fatal("nil bucket Upload should return an error")
+	}
+	if err := bucket.Delete(nil, "key"); err == nil {
+		t.Fatal("nil bucket Delete should return an error")
+	}
+
+	bucket = &Bucket{name: "test", cfg: &Config{}}
+	if err := bucket.Check(nil); err == nil {
+		t.Fatal("bucket without client Check should return an error")
+	}
+	if _, err := bucket.Presign(nil, "key"); err == nil {
+		t.Fatal("bucket without client Presign should return an error")
+	}
+}
+
+func TestBucketHelpersAreNilSafe(t *testing.T) {
+	var bucket *Bucket
+	if got := bucket.Name(); got != "" {
+		t.Fatalf("nil Name() = %q", got)
+	}
+	if bucket.IsPublicRead() {
+		t.Fatal("nil bucket must not be public")
+	}
+	if bucket.expiresSeconds() != 3600 {
+		t.Fatal("nil bucket should use default expiry")
+	}
+	if bucket.shouldResume(1 << 30) {
+		t.Fatal("nil bucket should not select multipart upload")
+	}
+	if got := bucket.resolveContentType("x.png"); got != "application/octet-stream" {
+		t.Fatalf("nil bucket content type = %q", got)
+	}
+	if err := bucket.Download(nil, "key", &writeAtBuf{}); err == nil {
+		t.Fatal("nil bucket Download should return an error")
+	}
+	if _, err := (&writeAtWriter{}).Write([]byte("x")); err == nil {
+		t.Fatal("nil writer should return an error")
+	}
+	var buf *writeAtBuf
+	if _, err := buf.WriteAt([]byte("x"), 0); err == nil {
+		t.Fatal("nil buffer should return an error")
+	}
+}
+
 func TestWriteAtWriter(t *testing.T) {
 	buf := &writeAtBuf{}
 	aw := &writeAtWriter{w: buf}
